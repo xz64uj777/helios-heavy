@@ -21,6 +21,30 @@ function hasGlobbedMigrations(root: string): boolean {
   }
 }
 
+function apkMimePlugin(): Plugin {
+  const mark = (
+    req: { url?: string },
+    res: { setHeader: (name: string, value: string) => void },
+    next: () => void,
+  ) => {
+    const path = (req.url ?? "").split("?", 1)[0] ?? "";
+    if (path.endsWith(".apk")) {
+      res.setHeader("Content-Type", "application/vnd.android.package-archive");
+      res.setHeader("Content-Disposition", 'attachment; filename="HeliosHeavy.apk"');
+    }
+    next();
+  };
+  return {
+    name: "helios-apk-mime",
+    configureServer(server) {
+      server.middlewares.use(mark);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(mark);
+    },
+  };
+}
+
 /**
  * Finish PGLite bootstrap during dev-server setup (before traffic). Vite awaits
  * async `configureServer` hooks. Production: `src/lib/db` kicks `ensureDbReady`
@@ -159,6 +183,7 @@ export default defineConfig(({ command, isPreview }) => ({
   resolve: { tsconfigPaths: true },
   plugins: [
     pgliteBootstrapPlugin(),
+    apkMimePlugin(),
     // Before tanstackStart so /auth/popup never falls through to the SPA.
     authPopupPlugin(),
     // Dev-only /__app-env, read by scripts/check-auth-invariant.mjs.

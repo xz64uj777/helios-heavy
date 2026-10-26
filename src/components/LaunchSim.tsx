@@ -38,6 +38,7 @@ import {
   PAYLOADS,
   RECOVERY,
   VEHICLES,
+  specOf,
   stackPrice,
 } from "@/game/config";
 import { MISSIONS, nextMissionId, nextSpacewalk, isSpacewalkMission } from "@/game/missions";
@@ -62,7 +63,8 @@ import {
   formatMoney,
   pilotLevel,
   recordFlight,
-  unlockedMissions,
+  buyCore,
+  CORE_PRICE,
   type AchievementDef,
   type PilotProfile,
   type ScoreCard,
@@ -127,6 +129,7 @@ export function LaunchSim() {
   const [coachLog, setCoachLog] = useState<CoachLesson[]>([]);
   const [coachIdx, setCoachIdx] = useState(0);
   const [coachPinned, setCoachPinned] = useState(false);
+  const coachFollow = useRef(true);
   const [stayFlying, setStayFlying] = useState(false);
   const [profile, setProfile] = useState<PilotProfile>(() => loadProfile());
   const [lastScore, setLastScore] = useState<ScoreCard | null>(null);
@@ -265,12 +268,9 @@ export function LaunchSim() {
   }, [showCoach, liveLesson?.id]);
 
   useEffect(() => {
-    if (!showCoach || coachPinned || coachLog.length === 0) return;
-    const last = coachLog.length - 1;
-    if (coachIdx === last) return;
-    const t = window.setTimeout(() => setCoachIdx(last), 4800);
-    return () => window.clearTimeout(t);
-  }, [showCoach, coachPinned, coachLog.length, coachIdx]);
+    if (!coachFollow.current) return;
+    setCoachIdx(Math.max(0, coachLog.length - 1));
+  }, [coachLog.length]);
 
   const shownLesson = coachLog[coachIdx] ?? liveLesson;
 
@@ -309,8 +309,7 @@ export function LaunchSim() {
           coachLesson={hud ? nextLesson(hud) : null}
           onAskCoach={toggleCoach}
           onLaunch={() => {
-            const allowed = opts.gameMode === "sandbox" || unlockedMissions(profile).has(config.mission);
-            if (!allowed) return;
+            if (opts.gameMode === "career" && profile.cores < specOf(config).cores) return;
             const price = stackPrice(config);
             if (price > profile.credits) return;
             if (price > 0) setProfile(spendCredits(profile, price));
@@ -326,8 +325,7 @@ export function LaunchSim() {
           }}
           onQuickWalk={() => {
             if (!isSpacewalkMission(config.mission)) return;
-            const allowed = opts.gameMode === "sandbox" || unlockedMissions(profile).has(config.mission);
-            if (!allowed) return;
+            if (opts.gameMode === "career" && profile.cores < specOf(config).cores) return;
             const price = stackPrice(config);
             if (price > profile.credits) return;
             if (price > 0) setProfile(spendCredits(profile, price));
@@ -359,6 +357,7 @@ export function LaunchSim() {
           coachIdx={coachIdx}
           coachCount={Math.max(1, coachLog.length)}
           onPrevCoach={() => {
+            coachFollow.current = false;
             setCoachPinned(true);
             setCoachIdx((i) => Math.max(0, i - 1));
           }}
@@ -366,7 +365,10 @@ export function LaunchSim() {
             setCoachIdx((i) => {
               const last = Math.max(0, coachLog.length - 1);
               const n = Math.min(last, i + 1);
-              if (n >= last) setCoachPinned(false);
+              if (n >= last) {
+                coachFollow.current = true;
+                setCoachPinned(false);
+              }
               return n;
             });
           }}
@@ -394,6 +396,10 @@ export function LaunchSim() {
             setStayFlying(false);
             gameRef.current?.abort();
           }}
+          onResume={() => {
+            const g = gameRef.current;
+            if (g) g.input.touchPause = true;
+          }}
           onThrottle={(v) => {
             const g = gameRef.current;
             if (!g) return;
@@ -407,7 +413,9 @@ export function LaunchSim() {
         />
       )}
 
-      {flying && hud && <TouchPad game={gameRef} warp={hud.timeScale} camera={hud.camera} />}
+      {flying && hud && (
+        <TouchPad game={gameRef} warp={hud.timeScale} camera={hud.camera} ascent={hud.moonAscent} />
+      )}
 
       {ended && hud && (
         <EndCard
@@ -420,7 +428,6 @@ export function LaunchSim() {
               ? (() => {
                   const nxt = nextMissionId(hud.mission) ?? nextSpacewalk(hud.mission);
                   if (!nxt) return null;
-                  if (opts.gameMode === "career" && !unlockedMissions(profile).has(nxt)) return null;
                   return nxt;
                 })()
               : null
@@ -488,8 +495,6 @@ function Hangar({
   coachLesson: CoachLesson | null;
   onAskCoach: () => void;
 }) {
-  const unlocked = unlockedMissions(profile);
-  const lockedCurrent = opts.gameMode === "career" && !unlocked.has(config.mission);
   const level = pilotLevel(profile.xp);
   const [reviewFlightId, setReviewFlightId] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
@@ -522,8 +527,14 @@ function Hangar({
     }
   };
   const yard = stackPrice(config);
+  const needCores = specOf(config).cores;
+  const shortCores = opts.gameMode === "career" && profile.cores < needCores;
   const broke = yard > profile.credits;
-  const launchLabel = lockedCurrent ? "Mission locked" : broke ? `Need ${formatMoney(yard - profile.credits)}` : "Launch";
+  const launchLabel = shortCores
+    ? `Need ${needCores - profile.cores} more core${needCores - profile.cores === 1 ? "" : "s"}`
+    : broke
+      ? `Need ${formatMoney(yard - profile.credits)}`
+      : "Launch";
   const spacewalk = isSpacewalkMission(config.mission);
   const summary = [
     MISSIONS[config.mission].name,
@@ -533,16 +544,15 @@ function Hangar({
   ].filter(Boolean).join(" · ");
 
   return (
-    <section data-game-input-lock className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-end">
-      <div className="pointer-events-none px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
+    <section data-game-input-lock className="pointer-events-none absolute inset-0 z-20 flex min-h-0 flex-col">
+      <div className="pointer-events-none shrink-0 px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
         <p className="font-mono text-xs tracking-[0.18em] text-subtle uppercase">
           Lumen Dynamics · LC-7
         </p>
       </div>
-      <div className="flex-1" />
 
       {!sheetOpen && (
-        <div className="pointer-events-auto mx-auto w-full max-w-lg px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <div className="pointer-events-auto mx-auto mt-auto w-full max-w-lg min-h-0 overflow-y-auto px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
           <div className="rounded-xl border border-border bg-bg p-3">
             <div className="flex items-center justify-between gap-3">
               <p className="truncate font-mono text-xs text-muted">{summary}</p>
@@ -550,7 +560,7 @@ function Hangar({
                 L{level.level} · {profile.xp.toLocaleString()} XP
               </span>
             </div>
-            <p className="mt-1 font-mono text-xs text-subtle">
+            <p className="mt-1 hidden font-mono text-xs text-subtle sm:block">
               A/D pitch · W/S throttle · Space stage · G auto
             </p>
             {coachOn && coachLesson && (
@@ -570,9 +580,9 @@ function Hangar({
                 className="min-h-14 w-full text-base"
                 size="lg"
                 onClick={onLaunch}
-                disabled={lockedCurrent || broke}
+                disabled={broke || shortCores}
               >
-                {lockedCurrent || broke ? <Lock /> : <Rocket />}
+                {broke || shortCores ? <Lock /> : <Rocket />}
                 {launchLabel}
               </Button>
               {spacewalk && (
@@ -580,7 +590,7 @@ function Hangar({
                   className="min-h-12 w-full"
                   variant="secondary"
                   onClick={onQuickWalk}
-                  disabled={lockedCurrent || broke}
+                  disabled={broke || shortCores}
                 >
                   Quick walk
                 </Button>
@@ -608,16 +618,16 @@ function Hangar({
       )}
 
       {sheetOpen && (
-        <div className="pointer-events-auto mx-auto w-full max-w-lg rounded-t-xl border-t border-border bg-bg px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <div className="pointer-events-auto mx-auto mt-auto flex max-h-[min(88dvh,920px)] w-full max-w-lg min-h-0 flex-col rounded-t-xl border-t border-border bg-bg px-4 pt-2 pb-[max(1rem,env(safe-area-inset-bottom))]">
           <button
             type="button"
             aria-label="Hide mission sheet"
             onClick={() => setSheetOpen(false)}
-            className="mx-auto mb-2 flex h-8 w-full items-center justify-center"
+            className="mx-auto mb-2 flex h-8 w-full shrink-0 items-center justify-center"
           >
             <span className="h-1 w-10 rounded-full bg-border" />
           </button>
-          <header className="mb-3 flex items-start justify-between gap-2">
+          <header className="mb-3 flex shrink-0 items-start justify-between gap-2">
             <div>
               <h1 className="text-2xl font-semibold tracking-[-0.03em] text-fg">
                 Helios Heavy
@@ -629,18 +639,43 @@ function Hangar({
             </IconBtn>
           </header>
 
-          {!isNativeApk() && (
-            <a
-              href="/downloads/HeliosHeavy.apk"
-              download="HeliosHeavy.apk"
-              className="mb-3 flex min-h-12 items-center justify-center gap-2 rounded-lg border border-border bg-surface px-3 text-sm font-medium text-fg"
-            >
-              <Download className="size-4" />
-              Install Android APK
-            </a>
-          )}
-
-          <div className="max-h-[42vh] space-y-4 overflow-y-auto overscroll-contain">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain pb-2">
+            <Field label="Mission" hint={MISSIONS[config.mission].blurb}>
+              <Tiles
+                value={config.mission}
+                cols={2}
+                onChange={(mission: MissionId) => {
+                  const d = MISSIONS[mission];
+                  setConfig({
+                    ...config,
+                    mission,
+                    destination: d.destination,
+                    payload: d.payload,
+                    vehicle: d.vehicle,
+                    recovery: d.recovery,
+                    contractId: null,
+                    scenario: scenarioAllowed(config.scenario, mission) ? config.scenario : "nominal",
+                  });
+                }}
+                items={(Object.keys(MISSIONS) as MissionId[]).map((id) => {
+                  const best = profile.best[id];
+                  return {
+                    id,
+                    title: MISSIONS[id].name,
+                    meta: best ? `${best.medal} · ${best.score}` : profile.completed.includes(id) ? "Cleared" : undefined,
+                  };
+                })}
+              />
+            </Field>
+            {!isNativeApk() && (
+              <a
+                href="/downloads/HeliosHeavy.apk"
+                className="flex min-h-12 items-center justify-center gap-2 rounded-lg border border-border bg-surface px-3 text-sm font-medium text-fg"
+              >
+                <Download className="size-4" />
+                Install Android APK
+              </a>
+            )}
             <div className="rounded-lg border border-border bg-surface px-3 py-3">
               <div className="flex items-start justify-between gap-3">
                 <div>
@@ -650,6 +685,19 @@ function Hangar({
                     <span className="font-mono text-xs text-muted">{profile.xp.toLocaleString()} XP</span>
                     <span className="font-mono text-xs text-accent">{formatMoney(profile.credits)}</span>
                   </div>
+                  {opts.gameMode === "career" && (
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <span className="font-mono text-xs text-muted">Cores in yard · {profile.cores}</span>
+                      <button
+                        type="button"
+                        disabled={profile.credits < CORE_PRICE}
+                        onClick={() => onProfileChange(buyCore(profile))}
+                        className="min-h-10 rounded-md border border-border bg-bg px-2.5 font-mono text-[10px] tracking-wider text-fg uppercase disabled:opacity-40"
+                      >
+                        Buy core · {formatMoney(CORE_PRICE)}
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <Trophy className="size-5 text-accent" />
               </div>
@@ -700,7 +748,7 @@ function Hangar({
               {saveNotice && <p className="mt-2 text-xs leading-snug text-muted">{saveNotice}</p>}
             </div>
 
-            <Field label="Game mode" hint={opts.gameMode === "career" ? "Career unlocks missions as you prove the previous flight." : "Sandbox opens every mission immediately; flights still go in your log."}>
+            <Field label="Game mode" hint={opts.gameMode === "career" ? "Every mission is open. Career still keeps your record and pays the company." : "Every mission is open. Flights still go in your log."}>
               <Tiles
                 value={opts.gameMode}
                 cols={2}
@@ -724,35 +772,6 @@ function Hangar({
               />
             </Field>
 
-            <Field label="Mission" hint={MISSIONS[config.mission].blurb}>
-              <Tiles
-                value={config.mission}
-                cols={2}
-                onChange={(mission: MissionId) => {
-                  const d = MISSIONS[mission];
-                  setConfig({
-                    ...config,
-                    mission,
-                    destination: d.destination,
-                    payload: d.payload,
-                    vehicle: d.vehicle,
-                    recovery: d.recovery,
-                    contractId: null,
-                    scenario: scenarioAllowed(config.scenario, mission) ? config.scenario : "nominal",
-                  });
-                }}
-                items={(Object.keys(MISSIONS) as MissionId[]).map((id) => {
-                  const best = profile.best[id];
-                  const locked = opts.gameMode === "career" && !unlocked.has(id);
-                  return {
-                    id,
-                    title: MISSIONS[id].name,
-                    disabled: locked,
-                    meta: locked ? "Locked" : best ? `${best.medal} · ${best.score}` : undefined,
-                  };
-                })}
-              />
-            </Field>
             <Field
               label="Contract board"
               hint={config.contractId ? `${CONTRACTS[config.contractId].blurb} · +${CONTRACTS[config.contractId].rewardXp} first-clear XP` : "Optional high-risk objectives. First clear pays a large XP bounty."}
@@ -785,9 +804,8 @@ function Hangar({
                   { id: "none" as const, title: "No contract", meta: `${profile.contractsCompleted.length}/${CONTRACT_ORDER.length} cleared` },
                   ...CONTRACT_ORDER.map((id) => {
                     const c = CONTRACTS[id];
-                    const locked = opts.gameMode === "career" && !unlocked.has(c.mission);
                     const cleared = profile.contractsCompleted.includes(id);
-                    return { id, title: c.name, disabled: locked, meta: locked ? "Mission locked" : cleared ? "Cleared" : `+${c.rewardXp} XP` };
+                    return { id, title: c.name, meta: cleared ? "Cleared" : `+${c.rewardXp} XP` };
                   }),
                 ]}
               />
@@ -1003,9 +1021,9 @@ function Hangar({
             )}
           </div>
 
-          <Button size="lg" className="mt-4 min-h-12 w-full" onClick={onLaunch} disabled={lockedCurrent || broke}>
-            {lockedCurrent || broke ? <Lock /> : <Rocket />}
-            {lockedCurrent ? "Complete the previous career mission" : launchLabel}
+          <Button size="lg" className="mt-4 min-h-12 w-full" onClick={onLaunch} disabled={broke || shortCores}>
+            {broke || shortCores ? <Lock /> : <Rocket />}
+            {launchLabel}
           </Button>
           {spacewalk && (
             <Button
@@ -1013,7 +1031,7 @@ function Hangar({
               variant="secondary"
               className="mt-2 min-h-12 w-full"
               onClick={onQuickWalk}
-              disabled={lockedCurrent || broke}
+              disabled={broke || shortCores}
             >
               Quick walk
             </Button>
@@ -1097,6 +1115,7 @@ function Hud({
   onAuto,
   onMute,
   onAbort,
+  onResume,
   onThrottle,
   onThrottleEnd,
   showCoach,
@@ -1119,6 +1138,7 @@ function Hud({
   onAuto: () => void;
   onMute: () => void;
   onAbort: () => void;
+  onResume: () => void;
   onThrottle: (v: number) => void;
   onThrottleEnd: () => void;
   showCoach: boolean;
@@ -1233,9 +1253,23 @@ function Hud({
       )}
 
       {hud.paused && (
-        <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-xl border border-border bg-bg/90 px-6 py-4 text-center shadow-lg">
-          <div className="font-mono text-sm tracking-[0.2em] text-fg uppercase">Paused</div>
-          <div className="mt-1 text-xs text-muted">Tap Pause to resume</div>
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center p-6">
+          <div className="pointer-events-auto w-full max-w-xs rounded-xl border border-border bg-bg/95 px-5 py-5 text-center shadow-lg">
+            <div className="font-mono text-sm tracking-[0.2em] text-fg uppercase">Paused</div>
+            <Button
+              className="mt-4 min-h-14 w-full text-base"
+              onClick={onResume}
+            >
+              Resume
+            </Button>
+            <Button
+              className="mt-2 min-h-12 w-full"
+              variant="secondary"
+              onClick={onAbort}
+            >
+              Hangar
+            </Button>
+          </div>
         </div>
       )}
 
@@ -1985,10 +2019,12 @@ function TouchPad({
   game,
   warp,
   camera,
+  ascent,
 }: {
   game: RefObject<LaunchGame | null>;
   warp: number;
   camera: FollowId;
+  ascent: boolean;
 }) {
   const [held, setHeld] = useState<"left" | "right" | null>(null);
   const holdZoom = (dir: number) => {
@@ -2078,7 +2114,17 @@ function TouchPad({
           </div>
         </div>
       </div>
-      <div className="pointer-events-auto absolute right-3 bottom-3 left-3 flex justify-center gap-2 pb-[env(safe-area-inset-bottom)]">
+      <div className="pointer-events-auto absolute right-3 bottom-3 left-3 flex flex-col items-center gap-2 pb-[env(safe-area-inset-bottom)]">
+        {ascent && (
+          <Button
+            className="min-h-14 w-full max-w-xs"
+            onClick={() => game.current?.liftOff()}
+          >
+            <Rocket />
+            Lift off
+          </Button>
+        )}
+        <div className="flex justify-center gap-2">
         <Button
           size="sm"
           className="min-h-12"
@@ -2127,6 +2173,7 @@ function TouchPad({
           <Pause />
           Pause
         </Button>
+        </div>
       </div>
     </div>
   );

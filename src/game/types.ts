@@ -247,6 +247,8 @@ export type Sim = {
   evaStep: number;
   /** True once the player pinches or zooms during the walk. */
   evaCamFree: boolean;
+  /** Ship zoom saved at egress so the walk's auto-frame cannot stick. */
+  evaShipZoom: number;
   evaTaut: boolean;
 };
 
@@ -283,6 +285,8 @@ export type HudSnapshot = {
   destination: Destination;
   landings: number;
   landingGoal: number;
+  /** Cores this flight took out of the yard. 1 for a single stick, 3 for Heavy. */
+  cores: number;
   heading: number;
   speedForProbe: number;
   pitchDeg: number;
@@ -316,6 +320,7 @@ export type HudSnapshot = {
   boostersAttached: boolean;
   fairingOn: boolean;
   payloadDeployed: boolean;
+  moonAscent: boolean;
 };
 
 export type Actions = {

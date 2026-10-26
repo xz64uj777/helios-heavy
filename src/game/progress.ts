@@ -60,6 +60,8 @@ export type PilotProfile = {
   contractsCompleted: ContractId[];
   best: Partial<Record<MissionId, BestRecord>>;
   history: FlightRecord[];
+  /** Recoverable cores still in the yard. A lost or expended core is gone until you buy another. */
+  cores: number;
 };
 
 export type ScoreCard = {
@@ -121,6 +123,7 @@ const EMPTY: PilotProfile = {
   contractsCompleted: [],
   best: {},
   history: [],
+  cores: 3,
 };
 
 function clamp(v: number, lo: number, hi: number) {
@@ -253,6 +256,7 @@ function safeProfile(raw: Partial<PilotProfile> | null | undefined): PilotProfil
     contractsCompleted,
     best: sanitizeBest(raw.best),
     history,
+    cores: Math.max(0, Math.floor(finite(raw.cores ?? 3))),
   };
 }
 
@@ -387,6 +391,26 @@ export function flightPayout(hud: HudSnapshot, difficulty: Difficulty) {
   const base = MISSION_PAY[hud.mission] ?? 1_000_000;
   const salvage = hud.landingGoal > 0 ? Math.round((hud.landings / Math.max(1, hud.landingGoal)) * 480_000) : 0;
   return Math.round((base + salvage) * diff);
+}
+
+export const CORE_PRICE = 480_000;
+
+export function buyCore(profile: PilotProfile): PilotProfile {
+  if (profile.credits < CORE_PRICE) return profile;
+  const next = {
+    ...profile,
+    credits: profile.credits - CORE_PRICE,
+    cores: profile.cores + 1,
+  };
+  saveProfile(next);
+  return next;
+}
+
+export function coresUsed(hud: HudSnapshot): number {
+  const flew = hud.met > 5 || hud.peakAlt > 500;
+  if (!flew) return 0;
+  if (hud.recovery === "expend") return Math.max(1, hud.cores || 1);
+  return Math.max(0, hud.landingGoal - hud.landings);
 }
 
 export function spendCredits(profile: PilotProfile, amount: number): PilotProfile {
@@ -588,6 +612,7 @@ export function recordFlight(
     contractsCompleted: [...contractsCompleted],
     best,
     history: [record, ...profile.history].slice(0, HISTORY_LIMIT),
+    cores: Math.max(0, profile.cores - (mode === "career" ? coresUsed(hud) : 0)),
   };
   saveProfile(next);
   return {

@@ -20,6 +20,42 @@ type Particle = {
 
 type Star = { a: number; r: number; m: number };
 
+/** Liang–Barsky clip. Keeps path strokes inside a padded screen so huge orbits still draw. */
+function clipSegment(
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  xmin: number,
+  ymin: number,
+  xmax: number,
+  ymax: number,
+): { x0: number; y0: number; x1: number; y1: number } | null {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const p = [-dx, dx, -dy, dy];
+  const q = [x0 - xmin, xmax - x0, y0 - ymin, ymax - y0];
+  for (let i = 0; i < 4; i++) {
+    const pi = p[i] ?? 0;
+    const qi = q[i] ?? 0;
+    if (pi === 0) {
+      if (qi < 0) return null;
+    } else {
+      const t = qi / pi;
+      if (pi < 0) {
+        if (t > t1) return null;
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return null;
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return { x0: x0 + t0 * dx, y0: y0 + t0 * dy, x1: x0 + t1 * dx, y1: y0 + t1 * dy };
+}
+
 export class Renderer {
   private particles: Particle[] = [];
   private stars: Star[] = [];
@@ -49,7 +85,7 @@ export class Renderer {
     this.starsDraw(ctx, w, h, alt, sim);
     const tf = this.tf(sim, w, h);
     this.earth(ctx, sim, tf, w, h);
-    this.moon(ctx, sim, tf);
+    this.moon(ctx, tf);
     this.station(ctx, sim, tf);
     this.path(ctx, sim, tf);
     this.trail(ctx, sim, tf);
@@ -149,9 +185,17 @@ export class Renderer {
     const origin = tf.map(0, 0);
     const radTrue = R * tf.scale;
     const showGlobe = vis > 80_000 && radTrue < 2000;
-    const rad = radTrue;
+    const rad = Math.max(radTrue, 5);
 
     if (showGlobe) {
+      if (
+        origin.sx < -rad - 48 ||
+        origin.sx > w + rad + 48 ||
+        origin.sy < -rad - 48 ||
+        origin.sy > h + rad + 48
+      ) {
+        return;
+      }
       ctx.save();
       ctx.beginPath();
       ctx.arc(origin.sx, origin.sy, rad, 0, Math.PI * 2);
@@ -288,13 +332,11 @@ export class Renderer {
     }
   }
 
-  private moon(ctx: CanvasRenderingContext2D, sim: Sim, tf: ReturnType<Renderer["tf"]>) {
+  private moon(ctx: CanvasRenderingContext2D, tf: ReturnType<Renderer["tf"]>) {
     const m = moonPos();
     const p = tf.map(m.x, m.y);
-    const rad = Math.max(2.5, MOON_R * tf.scale);
-    if (p.sx < -200 || p.sx > tf.w + 200 || p.sy < -200 || p.sy > tf.h + 200) {
-      if (rad < 4 && sim.cam.vis < 8_000_000) return;
-    }
+    const rad = Math.max(4, MOON_R * tf.scale);
+    if (p.sx < -rad - 48 || p.sx > tf.w + rad + 48 || p.sy < -rad - 48 || p.sy > tf.h + rad + 48) return;
     ctx.save();
     ctx.beginPath();
     ctx.arc(p.sx, p.sy, rad, 0, Math.PI * 2);
@@ -522,6 +564,11 @@ export class Renderer {
       width: number,
       dash: number[],
     ) => {
+      // A trans-lunar ellipse is hundreds of thousands of km across. Mapping the
+      // far side while zoomed on the ship produces coordinates past 1e7 px, and
+      // mobile canvas then drops the entire stroke — the blue path vanishes.
+      const pad = 120;
+      const mapped = pts.map((pt) => tf.map(pt.x, pt.y));
       ctx.save();
       ctx.beginPath();
       ctx.strokeStyle = color;
@@ -529,12 +576,21 @@ export class Renderer {
       ctx.setLineDash(dash);
       ctx.lineJoin = "round";
       ctx.lineCap = "round";
-      for (let i = 0; i < pts.length; i++) {
-        const p = tf.map(pts[i].x, pts[i].y);
-        if (i === 0) ctx.moveTo(p.sx, p.sy);
-        else ctx.lineTo(p.sx, p.sy);
+      let pen = false;
+      for (let i = 1; i < mapped.length; i++) {
+        const a = mapped[i - 1]!;
+        const b = mapped[i]!;
+        const seg = clipSegment(a.sx, a.sy, b.sx, b.sy, -pad, -pad, tf.w + pad, tf.h + pad);
+        if (!seg) {
+          pen = false;
+          continue;
+        }
+        if (!pen) ctx.moveTo(seg.x0, seg.y0);
+        else ctx.lineTo(seg.x0, seg.y0);
+        ctx.lineTo(seg.x1, seg.y1);
+        pen = true;
       }
-      ctx.stroke();
+      if (pen) ctx.stroke();
       ctx.restore();
     };
 

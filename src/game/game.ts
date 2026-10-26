@@ -7,6 +7,7 @@ import {
   abortToHangar,
   applyCamZoom,
   beginLaunch,
+  beginLunarAscent,
   beginSpacewalk,
   createSim,
   engineCount,
@@ -178,6 +179,11 @@ export class LaunchGame {
     saveFlight(this.sim);
   }
 
+  liftOff() {
+    beginLunarAscent(this.sim);
+    this.onHud(snapshot(this.sim));
+  }
+
   reset() {
     clearFlight();
     this.sim = createSim(this.config);
@@ -247,17 +253,26 @@ export class LaunchGame {
     // remain at the original 120 Hz step, while multi-day lunar coasts can
     // genuinely run at x512–x4096 without dropping most simulated time.
     const moonD = Math.hypot(this.sim.x - MOON_A, this.sim.y);
+    const moonAlt = moonD - MOON_R;
+    const earthAlt = Math.hypot(this.sim.x, this.sim.y) - 6_371_000;
     const deepCoast =
       scale > 8 &&
       (
         ((this.sim.phase === "tli" || this.sim.phase === "return") && moonD > MOON_R + 1_000_000) ||
         (this.sim.phase === "lunar" && moonD > MOON_R + 5_000_000 && this.sim.throttle < 0.02)
       );
-    const sliceDt = deepCoast ? 2 : scale > 8 ? 0.2 : STEP;
-    const maxCarry = deepCoast ? 180 : scale > 8 ? 12 : 0.18;
+    // Far from both bodies a longer slice is still a smooth Kepler coast, and
+    // it is the only way a phone frame can honestly play 30000×.
+    const farCoast =
+      deepCoast &&
+      this.sim.throttle < 0.02 &&
+      earthAlt > 50_000_000 &&
+      moonAlt > 25_000_000;
+    const sliceDt = farCoast ? 8 : deepCoast ? 2 : scale > 8 ? 0.2 : STEP;
+    const maxCarry = farCoast ? 600 : deepCoast ? 240 : scale > 8 ? 12 : 0.18;
     if (this.acc > maxCarry) this.acc = maxCarry;
     let steps = 0;
-    const maxSteps = deepCoast ? 120 : scale > 8 ? 90 : 22;
+    const maxSteps = farCoast ? 80 : deepCoast ? 120 : scale > 8 ? 90 : 22;
     while (this.acc >= sliceDt && steps < maxSteps) {
       const slice =
         steps === 0

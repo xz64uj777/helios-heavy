@@ -237,6 +237,7 @@ export function createSim(cfg: MissionConfig): Sim {
     tgtRvy: 0,
     evaStep: 0,
     evaCamFree: false,
+    evaShipZoom: 0,
     evaTaut: false,
   };
 }
@@ -665,7 +666,8 @@ function snapCamera(sim: Sim) {
 }
 
 function applyFollow(sim: Sim, follow: FollowId) {
-  sim.cam.savedZoom[sim.follow] = sim.cam.zoomVis;
+  const keepShipZoom = sim.evaActive && sim.follow === "stack";
+  if (!keepShipZoom) sim.cam.savedZoom[sim.follow] = sim.cam.zoomVis;
   sim.follow = follow;
   const saved = sim.cam.savedZoom[follow];
   sim.cam.zoomVis = saved && saved > 40 ? saved : camDefaultVis(follow);
@@ -703,18 +705,46 @@ function warpLimit(sim: Sim): number {
   const lunarMission = sim.config.mission === "lunar" || sim.config.mission === "home";
   const moonD = Math.hypot(sim.x - MOON_A, sim.y);
   const earthAlt = altitude(sim.x, sim.y);
-  if ((sim.phase === "tli" || sim.phase === "return") && moonD > MOON_SOI && earthAlt > 1_500_000) {
-    return 4096;
+  const moonAlt = moonD - MOON_R;
+  if (sim.phase === "return") {
+    // Real time through the lunar ascent burn and Earth entry. High warp only
+    // on the ballistic coasts, otherwise the ride home is most of an hour.
+    if (earthAlt < 300) return 1;
+    if (earthAlt < 2_000) return 2;
+    if (earthAlt < 20_000) return 4;
+    if (earthAlt < 200_000) return 8;
+    if (moonD < MOON_SOI) {
+      if (moonAlt < 500) return 1;
+      if (moonAlt < 30_000) return 8;
+      if (moonAlt < 3_000_000) return 32;
+      return 32768;
+    }
+    if (earthAlt > 2_000_000) return 32768;
+    return 8;
   }
-  if (lunarMission && sim.phase === "orbit" && !sim.tliBurning) return 128;
-  if (sim.phase === "lunar" && moonD > MOON_R + 5_000_000) return 2048;
-  if (sim.phase === "lunar" && moonD > MOON_R + 2_000_000) return 128;
-  if (sim.phase === "lunar" && moonD > MOON_R + 800_000) return 32;
+  // Inside the lunar sphere the fall is long but ballistic. Keep high warp
+  // until the ship is close, then drop so the landing burn cannot be skipped.
+  if (sim.phase === "lunar" && moonD < MOON_SOI) {
+    if (moonAlt < 300) return 1;
+    if (moonAlt < 2_000) return 2;
+    if (moonAlt < 15_000) return 4;
+    if (moonAlt < 2_000_000) return 8;
+    if (moonAlt < 8_000_000) return 32;
+    return 32768;
+  }
+  if ((sim.phase === "tli" || sim.phase === "lunar") && moonD < MOON_SOI && moonAlt < 2_000_000) return 4;
+  if (sim.phase === "tli" && moonD > MOON_SOI && earthAlt > 1_500_000) {
+    return 32768;
+  }
+  if (lunarMission && sim.phase === "orbit" && !sim.tliBurning) return 4096;
+  if (sim.phase === "lunar" && moonAlt > 5_000_000) return 32768;
+  if (sim.phase === "lunar" && moonAlt > 2_000_000) return 128;
+  if (sim.phase === "lunar" && moonAlt > 800_000) return 32;
   return 8;
 }
 
 function warpCycle(sim: Sim) {
-  const all = [1, 2, 4, 8, 32, 128, 512, 2048, 4096];
+  const all = [1, 2, 4, 8, 32, 128, 512, 2048, 4096, 8192, 32768];
   const seq = all.filter((v) => v <= warpLimit(sim));
   const i = seq.indexOf(sim.timeScale);
   sim.timeScale = seq[(i + 1) % seq.length] ?? 1;
@@ -831,10 +861,16 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
         if (speed < 5_300) upperKick = Math.min(upperKick, 0.58);
         else if (speed < 6_300) upperKick = Math.min(upperKick, 0.74);
         if (apoFrac > 0.92 && vr > 80 && speed > 6_300) upperKick = 0.92;
-      } else if (apoFrac > 0.92 && vr > 80) {
-        upperKick = 0.94;
+      } else {
+        // A lofted upper builds the target apo while most of the speed is still
+        // vertical, then the coast falls back into the atmosphere. Pitch toward
+        // the horizon as speed grows, and go flat once apo is already there.
+        const speedFrac = clamp((speed - 1_600) / 5_200, 0, 1);
+        upperKick = Math.max(0.8, 0.72 + 0.26 * speedFrac);
+        if (apoFrac > 0.82) upperKick = Math.max(upperKick, 0.94);
+        if (apoFrac > 0.98) upperKick = vr > 30 ? 1.08 : 1;
+        if (vr < -20 && alt < sim.targetApo * 0.8) upperKick = Math.min(upperKick, 0.75);
       }
-      if (vr < 80) upperKick = Math.min(upperKick, vr < -40 ? 0.32 : 0.48);
       desired = lerpAngle(radial, east, upperKick);
     }
     if (vr < -60 && alt < 90_000) {
@@ -843,6 +879,9 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
     throttle = 1;
     if (sim.q > 26_000) {
       throttle = clamp(1 - (sim.q - 26_000) / 90_000, 0.72, 1);
+    }
+    if (!sim.core.attached && apo > sim.targetApo * 0.99 && vr > 10) {
+      throttle = 0;
     }
     const parkingInserted =
       peri > sim.targetPeri * 0.94 &&
@@ -859,9 +898,9 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
       }
     } else if (
       !sim.core.attached &&
-      apo > sim.targetApo * 0.97 &&
+      apo > sim.targetApo * 0.96 &&
       peri < sim.targetPeri * 0.9 &&
-      vr > 35 &&
+      vr > 8 &&
       ((sim.payloadKind !== "tug" && sim.config.mission !== "gto") || speed > 6_300)
     ) {
       throttle = 0;
@@ -871,6 +910,8 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
       sim.objective = "Coast to apoapsis";
     }
     maxRate = alt < 6_000 ? 0.17 : alt < 28_000 ? 0.4 : 0.58;
+    // Same 120 Hz step as real time, just more of them per frame. Thick air stays slower.
+    if (sim.auto) sim.timeScale = alt < 10_000 || sim.q > 20_000 ? 4 : 8;
   } else if (sim.phase === "coast") {
     desired = prog;
     throttle = 0;
@@ -903,27 +944,50 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
     maxRate = 0.45;
   } else if (sim.phase === "circularize") {
     desired = prog;
-    const periGoal = Math.max(162_000, sim.targetPeri * 0.97);
-    const safe =
-      !el.hyperbolic &&
-      peri > 160_000 &&
-      apo > 170_000 &&
-      apo < 6_000_000;
-    const polished = safe && peri > periGoal * 0.98 && apo < sim.targetApo * 1.22 && apo > sim.targetApo * 0.72;
-    const stretching = safe && apo > sim.targetApo * 1.15;
-    if (polished || stretching || (safe && sim.upper.prop < sim.upper.propMax * 0.04)) {
+    const periGoal = sim.targetPeri * 0.92;
+    const apoHi = sim.targetApo * 1.12;
+    const apoLo = Math.min(sim.targetApo, sim.targetPeri) * 0.88;
+    const rNow = Math.hypot(sim.x, sim.y) || 1;
+    const vrNow = (sim.x * sim.vx + sim.y * sim.vy) / rNow;
+    const altNow = altitude(sim.x, sim.y);
+    const deepPark = sim.config.mission === "lunar" || sim.config.mission === "home" || sim.config.mission === "gto";
+    const periNeed = deepPark ? 155_000 : periGoal;
+    const atTop = vrNow < 80 && vrNow > -50 && altNow > 120_000;
+    const matched = deepPark
+      ? !el.hyperbolic && peri > periNeed && apo > 160_000 && altNow > 140_000
+      : !el.hyperbolic &&
+        peri > periGoal &&
+        apo < apoHi &&
+        apo > apoLo &&
+        Math.abs(apo - peri) < Math.max(sim.targetApo, sim.targetPeri) * 0.2;
+    const outOfFuel = sim.upper.prop < sim.upper.propMax * 0.04;
+    if (matched) {
       throttle = 0;
       sim.phase = "orbit";
       event(sim, "SECO-2");
       sim.objective = "Orbit";
-    } else if (safe) {
-      throttle = 0.3;
-      maxRate = 0.5;
-      sim.objective = `Trim orbit · peri ${Math.max(0, peri / 1000).toFixed(0)} km`;
-    } else {
+    } else if (outOfFuel) {
+      throttle = 0;
+      sim.objective = `Out of fuel · peri ${Math.max(0, peri / 1000).toFixed(0)} km`;
+    } else if (peri < periNeed && altNow > 90_000) {
       throttle = 1;
       maxRate = 0.55;
-      sim.objective = `Circularize · peri ${Math.max(0, peri / 1000).toFixed(0)} km`;
+      sim.timeScale = 1;
+      sim.objective = `Raise periapsis · ${Math.max(0, peri / 1000).toFixed(0)} km`;
+    } else if (!atTop) {
+      throttle = 0;
+      maxRate = 0.45;
+      sim.objective = "Coast to apoapsis";
+      if (sim.auto && altNow > 130_000 && sim.timeScale < 8) sim.timeScale = 8;
+    } else if (apo > apoHi) {
+      throttle = 0;
+      sim.objective = "Apoapsis high · hold for the next pass";
+    } else {
+      const short = periGoal - peri;
+      throttle = short > 80_000 ? 1 : short > 30_000 ? 0.5 : 0.25;
+      maxRate = 0.5;
+      sim.timeScale = 1;
+      sim.objective = `Circularize · peri ${Math.max(0, peri / 1000).toFixed(0)} km · apo ${Math.max(0, apo / 1000).toFixed(0)} km`;
     }
   } else if (sim.phase === "orbit") {
     desired = prog;
@@ -935,6 +999,7 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
         desired = prog;
         throttle = 1;
         maxRate = 0.55;
+        sim.timeScale = 4;
         sim.objective = `GTO injection · apo ${Math.max(0, apo / 1_000_000).toFixed(1)} Mm`;
         if (apo >= gtoTarget * 0.97 && peri > 150_000) {
           throttle = 0;
@@ -956,12 +1021,13 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
           : "Stabilize Earth parking orbit";
         if (parkingStable && phaseErr < TLI_WINDOW) {
           sim.tliBurning = true;
-          sim.timeScale = 1;
+          sim.timeScale = 4;
           event(sim, "TLI BURN");
         } else if (sim.auto) {
-          if (phaseErr > 0.35 && sim.timeScale < 32) sim.timeScale = 32;
-          else if (phaseErr < 0.24 && sim.timeScale > 8) sim.timeScale = 8;
-          else if (phaseErr < 0.16 && sim.timeScale > 2) sim.timeScale = 2;
+          if (phaseErr > 0.5 && sim.timeScale < 4096) sim.timeScale = 4096;
+          else if (phaseErr > 0.3 && sim.timeScale < 512) sim.timeScale = 512;
+          else if (phaseErr < 0.22 && sim.timeScale > 16) sim.timeScale = 16;
+          else if (phaseErr < 0.15 && sim.timeScale > 4) sim.timeScale = 4;
         }
       }
 
@@ -969,11 +1035,12 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
         desired = prog;
         throttle = 1;
         maxRate = 0.5;
+        sim.timeScale = 4;
         sim.objective = `Trans-lunar burn · apo ${Math.max(0, apo / 1_000_000).toFixed(0)} Mm`;
         if (apo >= TLI_TARGET_APO || el.hyperbolic) {
           throttle = 0;
           sim.phase = "tli";
-          sim.timeScale = 2048;
+          sim.timeScale = 32768;
           event(sim, "TLI");
           sim.objective = "Coast to the Moon";
         }
@@ -984,11 +1051,11 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
     throttle = 0;
     const moonD = Math.hypot(sim.x - MOON_A, sim.y);
     sim.objective = `Coast to Moon · ${Math.max(0, (moonD - MOON_R) / 1_000_000).toFixed(1)} Mm`;
-    // Keep high warp through the long, engine-off approach. Physics uses a
-    // coarse deep-space slice here and lunar guidance will step warp down near
-    // the actual braking gate, so slowing tens of millions of meters early only
-    // turned a valid mission into a long real-time wait.
-    if (moonD < MOON_SOI * 1.002 && sim.timeScale > 128) sim.timeScale = 128;
+    // The cutoff happens down at a few hundred kilometres, where the warp cap
+    // is still 8. Set the coast every step so it climbs to the high cap once
+    // the stack is actually clear of Earth, instead of staying at 8× for days.
+    if (moonD > MOON_SOI) sim.timeScale = 32768;
+    else if (sim.timeScale > 128) sim.timeScale = 128;
   } else if (sim.phase === "lunar") {
     const dx = sim.x - MOON_A;
     const dy = sim.y;
@@ -1006,6 +1073,7 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
       desired = Math.atan2(uy, ux);
       throttle = 0;
       if (m === "home" && sim.auto && sim.t >= sim.moonTouchdownAt + 3) {
+        beginLunarAscent(sim);
         const earthR = Math.hypot(sim.x, sim.y) || 1;
         const earthUx = sim.x / earthR;
         const earthUy = sim.y / earthR;
@@ -1031,12 +1099,13 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
           throttle = 1;
         }
         maxRate = 1.05;
+        sim.timeScale = 8;
         sim.objective = sim.clamps ? "Lunar ascent ignition" : "Trans-Earth injection";
         if (!sim.clamps && altM > 120_000 && teiError < 55 && earthVr < -2_900) {
           throttle = 0;
           sim.phase = "return";
           sim.homebound = true;
-          sim.timeScale = 512;
+          sim.timeScale = 32768;
           event(sim, "TEI · HOMEBOUND");
         }
       }
@@ -1055,29 +1124,51 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
       const stopDist = (speedToKill * speedToKill) / (2 * netBrake);
       const ignitionAlt = Math.max(135_000, stopDist * 1.55 + 95_000);
       const shouldBrake = altM <= ignitionAlt || vr > 80;
-      // TLI is intentionally tolerant so players do not need a pixel-perfect
-      // departure burn. Once inside lunar SOI, autopilot trims the incoming
-      // trajectory into a low-angular-momentum descent corridor. Without this
-      // correction, tiny transfer errors can turn into a days-long high lunar
-      // flyby when high warp is used.
-      const approachErrorVr = -260 - vr;
-      const approachErrorVt = -vt;
-      const approachDvError = Math.hypot(approachErrorVr, approachErrorVt);
-      if (sim.auto && !sim.lunarApproachDone && altM > 8_000_000 && approachDvError < 24) {
+      const mv2 = sim.vx * sim.vx + sim.vy * sim.vy;
+      const mEnergy = mv2 * 0.5 - MOON_GM / d;
+      const mh = dx * sim.vy - dy * sim.vx;
+      const mEcc = Math.sqrt(Math.max(0, 1 + (2 * mEnergy * mh * mh) / (MOON_GM * MOON_GM)));
+      const mPeri = (mEnergy >= 0
+        ? (mh * mh) / (MOON_GM * (1 + mEcc))
+        : (-MOON_GM / (2 * mEnergy)) * (1 - mEcc)) - MOON_R;
+      // One or two short burns to put the velocity on the Moon, then a ballistic
+      // coast. Holding a commanded sink rate from the edge of the sphere of
+      // influence hovers against lunar gravity for hours and never lands.
+      const aimed = Math.abs(vt) < Math.max(70, Math.abs(vr) * 0.12);
+      const onImpact = mPeri < 50_000 && vr < -20 && aimed;
+      if (sim.auto && !sim.lunarApproachDone && altM < 20_000_000 && onImpact) {
         sim.lunarApproachDone = true;
         event(sim, "LUNAR CORRIDOR SET");
       }
-      const needsApproachCorrection =
-        sim.auto && !sim.lunarApproachDone && altM > 8_000_000;
+      const receding = vr > 50 && altM < 55_000_000;
+      const needAim =
+        sim.auto &&
+        altM > 4_000_000 &&
+        altM < 90_000_000 &&
+        (Math.abs(vt) > 45 || receding) &&
+        !(onImpact && altM < 15_000_000);
+      const needSpeed =
+        sim.auto &&
+        !needAim &&
+        altM > 22_000_000 &&
+        altM < 90_000_000 &&
+        vr > -700 &&
+        !sim.lunarApproachDone;
 
-      if (needsApproachCorrection) {
-        if (sim.timeScale > 1) sim.timeScale = 1;
-        const ax = ux * approachErrorVr + tx * approachErrorVt;
-        const ay = uy * approachErrorVr + ty * approachErrorVt;
+      if (needAim || needSpeed) {
+        sim.timeScale = 4;
+        const errVt = -vt;
+        const errVr = receding ? -420 - vr : needSpeed ? -800 - vr : 0;
+        const ax = ux * errVr + tx * errVt;
+        const ay = uy * errVr + ty * errVt;
         desired = Math.atan2(ay, ax);
-        throttle = approachDvError < 45 ? clamp(approachDvError / 260, 0.035, 0.28) : clamp(approachDvError / 220, 0.12, 1);
+        const misaligned = Math.abs(wrapAngle(desired - sim.heading)) > 0.4;
+        const mag = Math.hypot(errVr, errVt);
+        throttle = misaligned ? 0 : clamp(mag / 320, 0.2, 1);
         maxRate = 1.05;
-        sim.objective = `Lunar approach correction · Δv ${approachDvError.toFixed(0)} m/s`;
+        sim.objective = needAim
+          ? `Aim at the Moon · cross-track ${Math.abs(vt).toFixed(0)} m/s`
+          : `Speed the fall · ${Math.abs(vr).toFixed(0)} m/s`;
       } else if (!shouldBrake) {
         // Point retrograde now so ignition does not waste seconds slewing, but
         // keep the engines completely off until the calculated braking gate.
@@ -1085,9 +1176,9 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
         throttle = 0;
         const burnIn = Math.max(0, altM - ignitionAlt);
         sim.objective = `Lunar coast · ${fmtKm(altM)} · burn in ${fmtKm(burnIn)}`;
-        if (sim.auto && altM > 5_000_000 && sim.timeScale < 2048) sim.timeScale = 2048;
-        else if (sim.auto && altM > 2_000_000 && sim.timeScale < 128) sim.timeScale = 128;
-        if (altM < 2_000_000 && sim.timeScale > 32) sim.timeScale = 32;
+        if (sim.auto && altM > 8_000_000) sim.timeScale = 32768;
+        else if (sim.auto && altM > 2_000_000) sim.timeScale = 32;
+        if (altM < 2_000_000 && sim.timeScale > 8) sim.timeScale = 8;
       } else {
         const targetVr =
           altM > 120_000 ? -180 :
@@ -1148,7 +1239,7 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
       } else {
         throttle = 0;
         sim.objective = `Home coast · Earth ${Math.max(0, earthAlt / 1_000_000).toFixed(0)} Mm`;
-        if (sim.timeScale < 512) sim.timeScale = 512;
+        if (sim.timeScale < 32768) sim.timeScale = 32768;
       }
     } else if (earthAlt > 160_000) {
       const targetSpeed = earthAlt > 900_000 ? 5_200 : earthAlt > 400_000 ? 4_100 : 2_900;
@@ -1234,6 +1325,8 @@ function guidance(sim: Sim, dt: number, manualPitch: number, manThrot: boolean) 
     sim.omega += (want - sim.omega) * blend;
     if (!sim.throttleHold || throttle < 0.04) sim.throttle = throttle;
   }
+  const cap = warpLimit(sim);
+  if (sim.timeScale > cap) sim.timeScale = cap;
 }
 
 function autoStage(sim: Sim) {
@@ -1529,10 +1622,14 @@ function groundFlyer(sim: Sim, f: Flyer, spd: number, alt: number) {
   }
 }
 
+/** Half-height of the view, in metres. Wide enough to frame Earth and the Moon together on a tall phone. */
+const CAM_VIS_MIN = 42;
+const CAM_VIS_MAX = 1.6e9;
+
 function updateCamera(sim: Sim, dt: number) {
   const alt = altitude(sim.x, sim.y);
   const t = lookTarget(sim);
-  const vis = clamp(sim.cam.zoomVis, 42, 1.2e8);
+  const vis = clamp(sim.cam.zoomVis, CAM_VIS_MIN, CAM_VIS_MAX);
   const suitCam = sim.evaActive && sim.follow !== "earth";
   if (suitCam) {
     // Lock onto the astronaut. A smoothed chase cannot keep up with orbital
@@ -1555,12 +1652,12 @@ function updateCamera(sim: Sim, dt: number) {
   sim.cam.vis += (vis - sim.cam.vis) * (1 - Math.exp((suitCam ? -14 : -9) * dt));
   if (Math.abs(sim.cam.vis - vis) < vis * 0.003) sim.cam.vis = vis;
 
-  const rolling = Math.abs(sim.cam.roll) > 0.04;
+  const rolling = Math.abs(sim.cam.roll) > 0.08;
   const rollOn =
     !suitCam &&
     sim.follow === "stack" &&
-    vis < R * (rolling ? 0.5 : 0.32) &&
-    alt > (rolling ? 70_000 : 95_000);
+    vis < R * (rolling ? 0.85 : 0.28) &&
+    alt > (rolling ? 40_000 : 120_000);
   const wantRoll = rollOn ? radialHeading(sim.x, sim.y) - Math.PI / 2 : 0;
   let dRoll = wantRoll - sim.cam.roll;
   while (dRoll > Math.PI) dRoll -= Math.PI * 2;
@@ -1594,7 +1691,7 @@ export function applyCamZoom(sim: Sim, zoomSteps: number, zoomHold: number, dt: 
   }
   if (zoomHold) v *= Math.exp(zoomHold * rate * dt);
   if (pinchMul > 0 && pinchMul !== 1 && Number.isFinite(pinchMul)) v *= pinchMul;
-  sim.cam.zoomVis = clamp(v, 42, 1.2e8);
+  sim.cam.zoomVis = clamp(v, CAM_VIS_MIN, CAM_VIS_MAX);
   sim.cam.zoomMul = sim.cam.zoomVis / 310;
 
   const zoomingIn = zoomHold < 0 || zoomSteps < 0 || pinchMul < 0.98;
@@ -1883,9 +1980,9 @@ export function stepSim(sim: Sim, dt: number, act: Actions) {
     sim.timeScale = 8;
   }
 
-  if (sim.t > 1_200 && sim.config.mission !== "lunar" && sim.config.mission !== "home" && sim.phase !== "orbit" && sim.phase !== "ended") {
+  if (sim.t > 3_600 && sim.config.mission !== "lunar" && sim.config.mission !== "home" && sim.phase !== "orbit" && sim.phase !== "ended") {
     const el = orbitElements(sim.x, sim.y, sim.vx, sim.vy);
-    if (el.periAlt > 160_000) {
+    if (el.periAlt > sim.targetPeri * 0.92 && el.apoAlt < sim.targetApo * 1.12 && el.apoAlt > sim.targetApo * 0.85) {
       sim.phase = "orbit";
       event(sim, "ORBIT");
     } else {
@@ -2079,10 +2176,13 @@ function beginEva(sim: Sim) {
   syncEva(sim);
   sim.evaHeading = Math.atan2(sim.tgtOy - sim.evaOy, sim.tgtOx - sim.evaOx);
   const zoom = sim.config.mission === "capture" ? 3_600 : sim.config.mission === "repair" ? 640 : 320;
+  if (!(sim.evaShipZoom > 0)) {
+    const remembered = sim.cam.savedZoom.stack;
+    sim.evaShipZoom = remembered && remembered > 40 ? remembered : Math.min(sim.cam.zoomVis, 900);
+  }
   sim.follow = "stack";
   sim.cam.zoomVis = zoom;
   sim.cam.vis = zoom;
-  sim.cam.savedZoom.stack = zoom;
   sim.cam.x = sim.evaX;
   sim.cam.y = sim.evaY;
   sim.cam.roll = 0;
@@ -2134,6 +2234,12 @@ function tryEvaGrab(sim: Sim) {
   const shipRel = Math.hypot(sim.evaRvx, sim.evaRvy);
   if (shipDist < 7 && shipRel < 1.4) {
     sim.evaActive = false;
+    if (sim.evaShipZoom > 40) {
+      sim.cam.zoomVis = sim.evaShipZoom;
+      sim.cam.vis = sim.evaShipZoom;
+      sim.cam.savedZoom.stack = sim.evaShipZoom;
+      sim.evaShipZoom = 0;
+    }
     const m = sim.config.mission;
     if (m === "capture") success(sim, "Satellite aboard", "The derelict is tied down. Hatch is sealed.");
     else if (m === "repair") success(sim, "Truss secured", "Both panels are live and you are back inside.");
@@ -2290,7 +2396,6 @@ function stepEva(sim: Sim, dt: number, suitThrottle: number, pitch: number) {
     const fit = clamp(dist * 2.4 + 120, 150, sim.config.mission === "capture" ? 4_000 : 860);
     const a = 1 - Math.exp(-0.65 * dt);
     sim.cam.zoomVis += (fit - sim.cam.zoomVis) * a;
-    sim.cam.savedZoom.stack = sim.cam.zoomVis;
   }
 
   syncEva(sim);
@@ -2368,12 +2473,23 @@ function missionTick(sim: Sim, dt: number, alt: number, speed: number) {
     }
   }
 
-  if (m === "leo" && sim.phase === "orbit" && el.periAlt > 160_000 && sim.deployTimer > 2.5) {
-    success(
-      sim,
-      "Orbit confirmed",
-      `Stable orbit. Apo ${(el.apoAlt / 1000).toFixed(0)} km · peri ${(el.periAlt / 1000).toFixed(0)} km.`,
-    );
+  if (m === "leo" && sim.phase === "orbit" && sim.deployTimer > 2.5) {
+    const apoHi = sim.targetApo * 1.12;
+    const apoLo = Math.min(sim.targetApo, sim.targetPeri) * 0.88;
+    const periLo = sim.targetPeri * 0.92;
+    if (
+      !el.hyperbolic &&
+      el.periAlt > periLo &&
+      el.periAlt < apoHi &&
+      el.apoAlt > apoLo &&
+      el.apoAlt < apoHi
+    ) {
+      success(
+        sim,
+        "Orbit confirmed",
+        `Stable orbit. Apo ${(el.apoAlt / 1000).toFixed(0)} km · peri ${(el.periAlt / 1000).toFixed(0)} km.`,
+      );
+    }
   }
   if (
     m === "gto" &&
@@ -2517,6 +2633,7 @@ export function snapshot(sim: Sim): HudSnapshot {
     destination: sim.config.destination,
     landings: sim.landings,
     landingGoal: sim.landingGoal,
+    cores: specOf(sim.config).cores,
     heading: sim.heading,
     speedForProbe: speed,
     pitchDeg,
@@ -2545,12 +2662,59 @@ export function snapshot(sim: Sim): HudSnapshot {
     boostersAttached: sim.boosterL.attached || sim.boosterR.attached,
     fairingOn: !sim.fairingJettisoned,
     payloadDeployed: sim.payloadDeployed,
+    moonAscent: sim.moonLanded && sim.config.mission === "home" && sim.phase === "lunar" && sim.clamps,
   };
 }
 
 export function engineCount(sim: Sim): number {
   if (!sim.enginesLit) return 0;
   return activeEngines(sim);
+}
+
+/** Straight predicted arc when the Kepler conic degenerates (radial fall, or no orbit). */
+function radialCoast(
+  x: number,
+  y: number,
+  vx: number,
+  vy: number,
+  bodyR: number,
+  ox: number,
+  oy: number,
+): PredictedPath {
+  const empty: PredictedPath = {
+    points: [],
+    burn: [],
+    apo: null,
+    peri: null,
+    impact: null,
+    apoAlt: NaN,
+    periAlt: NaN,
+    closed: false,
+  };
+  const dx = x - ox;
+  const dy = y - oy;
+  const r = Math.hypot(dx, dy) || 1;
+  const ux = dx / r;
+  const uy = dy / r;
+  const vr = vx * ux + vy * uy;
+  const points: { x: number; y: number }[] = [];
+  if (vr < -8 && r > bodyR + 40) {
+    const steps = 48;
+    for (let i = 0; i <= steps; i++) {
+      const rr = r + (bodyR - r) * (i / steps);
+      points.push({ x: ox + ux * rr, y: oy + uy * rr });
+    }
+    return { ...empty, points, impact: points[points.length - 1] ?? null, periAlt: 0 };
+  }
+  const speed = Math.hypot(vx, vy);
+  if (speed < 1) return empty;
+  const dist = Math.min(Math.max(speed * 3_600, 500_000), 1.2e8);
+  const steps = 32;
+  for (let i = 0; i <= steps; i++) {
+    const s = (dist * i) / steps;
+    points.push({ x: x + (vx / speed) * s, y: y + (vy / speed) * s });
+  }
+  return { ...empty, points };
 }
 
 /** Projected coasting orbit (+ short burn stub while throttled). */
@@ -2574,8 +2738,23 @@ export function flightPath(sim: Sim): PredictedPath {
   const oy = lunar ? m.y : 0;
   const n = getSettings().quality === "low" ? 72 : getSettings().quality === "high" ? 180 : 120;
   let coast = sampleConic(sim.x, sim.y, sim.vx, sim.vy, gm, br, ox, oy, n);
-  if (!coast.closed || coast.points.length < 8 || !(coast.periAlt > 90_000)) {
+  // A radial lunar fall has no angular momentum, so the conic is undefined and
+  // the old 560 s ballistic stub was a dot. Draw the line down to the surface.
+  if (coast.points.length < 8) {
+    coast = radialCoast(sim.x, sim.y, sim.vx, sim.vy, br, ox, oy);
+  } else if (!lunar && (!coast.closed || !(coast.periAlt > 90_000))) {
     coast = sampleBallistic(sim.x, sim.y, sim.vx, sim.vy, gm, br, ox, oy, 560, n);
+  } else if (lunar) {
+    // Once the aim burn has killed cross-track speed, the Kepler samples collapse
+    // into a stub. The ship is falling straight at the surface — draw that line.
+    const rx = sim.x - ox;
+    const ry = sim.y - oy;
+    const rr = Math.hypot(rx, ry) || 1;
+    const vt = Math.abs(rx * sim.vy - ry * sim.vx) / rr;
+    const vr = (rx * sim.vx + ry * sim.vy) / rr;
+    if (vt < 140 && vr < -8 && coast.points.length < 36) {
+      coast = radialCoast(sim.x, sim.y, sim.vx, sim.vy, br, ox, oy);
+    }
   }
   let burn: PredictedPath["burn"] = [];
   if (sim.enginesLit && sim.throttle > 0.05) {
@@ -2592,7 +2771,7 @@ export function flightPath(sim: Sim): PredictedPath {
     const acc = th / stackMass(sim);
     if (acc > 0.2) {
       const long = sim.phase === "ascent" || sim.phase === "circularize" || !coast.closed;
-      burn = sampleBurn(
+      const powered = sampleBurn(
         sim.x,
         sim.y,
         sim.vx,
@@ -2603,35 +2782,32 @@ export function flightPath(sim: Sim): PredictedPath {
         br,
         ox,
         oy,
-        long ? 420 : 80,
-        long ? 160 : 64,
+        long ? 180 : 70,
+        long ? 90 : 48,
+        long ? "turn" : "hold",
       );
-      // During ascent the useful “where you’re going” line is the powered arc,
-      // not the tiny fall-back-to-Earth coast stub.
-      if (long && burn.length > 8) {
-        let maxR = 0;
-        let apo = burn[0] ?? null;
-        for (const pt of burn) {
-          const rr = Math.hypot(pt.x - ox, pt.y - oy);
-          if (rr > maxR) {
-            maxR = rr;
-            apo = pt;
-          }
-        }
-        coast = {
-          points: burn,
-          apo: maxR - br > 4_000 ? apo : null,
-          peri: null,
-          impact: null,
-          apoAlt: maxR - br,
-          periAlt: coast.periAlt,
-          closed: false,
-        };
-        burn = burn.slice(0, Math.min(36, burn.length));
+      if (long && powered.points.length > 8) {
+        const after = sampleConic(powered.x, powered.y, powered.vx, powered.vy, gm, br, ox, oy, n);
+        coast = after.closed && after.points.length > 8
+          ? after
+          : sampleBallistic(powered.x, powered.y, powered.vx, powered.vy, gm, br, ox, oy, 700, n);
       }
+      return { ...coast, burn: powered.points };
     }
   }
   return { ...coast, burn };
+}
+
+export function beginLunarAscent(sim: Sim) {
+  if (sim.ended || sim.config.mission !== "home" || !sim.moonLanded || sim.phase !== "lunar") return;
+  if (!sim.clamps && sim.enginesLit) return;
+  sim.clamps = false;
+  sim.enginesLit = true;
+  sim.throttle = 1;
+  sim.throttleHold = false;
+  sim.homebound = true;
+  event(sim, "LUNAR LIFTOFF");
+  sim.objective = "Clear the surface, then burn for Earth";
 }
 
 export function flipAutopilot(sim: Sim) {

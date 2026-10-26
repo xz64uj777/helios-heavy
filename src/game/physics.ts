@@ -363,20 +363,33 @@ export function sampleBurn(
   oy = 0,
   duration = 90,
   steps = 72,
-): PathPt[] {
-  const hx = Math.cos(heading);
-  const hy = Math.sin(heading);
+  steer: "hold" | "turn" = "hold",
+): { points: PathPt[]; x: number; y: number; vx: number; vy: number } {
   const dt = duration / steps;
   const out: PathPt[] = [{ x, y }];
   let px = x;
   let py = y;
   let pvx = vx;
   let pvy = vy;
+  let nose = heading;
   for (let i = 0; i < steps; i++) {
     const dx = px - ox;
     const dy = py - oy;
     const rr = Math.hypot(dx, dy);
     if (rr <= bodyR + 8) break;
+    if (steer === "turn") {
+      const radial = Math.atan2(dy, dx);
+      const east = radial - Math.PI / 2;
+      const prog = Math.atan2(pvy, pvx);
+      const speed = Math.hypot(pvx, pvy);
+      const follow = clamp((speed - 200) / 2200, 0, 1);
+      const kicked = lerpAngle(radial, east, 0.42);
+      const desired = lerpAngle(kicked, prog, follow);
+      const maxStep = 0.22 * dt;
+      nose += clamp(wrapAngle(desired - nose), -maxStep, maxStep);
+    }
+    const hx = Math.cos(nose);
+    const hy = Math.sin(nose);
     const r3 = rr * rr * rr;
     const ax = (-gm * dx) / r3 + thrustAcc * hx;
     const ay = (-gm * dy) / r3 + thrustAcc * hy;
@@ -386,6 +399,6 @@ export function sampleBurn(
     py += pvy * dt;
     out.push({ x: px, y: py });
   }
-  return out;
+  return { points: out, x: px, y: py, vx: pvx, vy: pvy };
 }
 
